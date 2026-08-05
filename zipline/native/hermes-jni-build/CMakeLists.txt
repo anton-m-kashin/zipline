@@ -266,11 +266,16 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
       set(_HERMES_VM_TARGET hermesvm_a)
     endif()
 
-    set(_HERMES_IOS_STATIC_OUT "${CMAKE_CURRENT_BINARY_DIR}/libhermesvm.a")
+    if(HERMESVM_LEAN)
+      set(_HERMES_IOS_STATIC_OUT "${CMAKE_CURRENT_BINARY_DIR}/libhermesvmlean.a")
+      set(_PRELINKED_O        "${CMAKE_CURRENT_BINARY_DIR}/libhermesvmlean_prelinked.o")
+    else()
+      set(_HERMES_IOS_STATIC_OUT "${CMAKE_CURRENT_BINARY_DIR}/libhermesvm.a")
+      set(_PRELINKED_O        "${CMAKE_CURRENT_BINARY_DIR}/libhermesvm_prelinked.o")
+    endif()
     set(_JSI_A            "${_hermes_subdir}/jsi/libjsi.a")
     set(_BOOST_CTX_A      "${_hermes_subdir}/external/boost/boost_1_86_0/libs/context/libboost_context.a")
     set(_HERMES_EXPORTS   "${CMAKE_CURRENT_SOURCE_DIR}/../hermes-ios.exports")
-    set(_PRELINKED_O      "${CMAKE_CURRENT_BINARY_DIR}/libhermesvm_prelinked.o")
 
     # Newer Xcode ld requires an explicit -platform_version for -r links.
     if(CMAKE_OSX_SYSROOT MATCHES "[Ss]imulator")

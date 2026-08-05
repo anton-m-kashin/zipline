@@ -15,6 +15,7 @@ import org.jetbrains.kotlin.konan.target.Family
 import org.jetbrains.kotlin.konan.target.KonanTarget
 import org.gradle.api.file.FileTree
 import org.gradle.api.publish.maven.MavenPublication
+import org.jetbrains.kotlin.gradle.tasks.CInteropProcess
 
 plugins {
   kotlin("multiplatform")
@@ -28,11 +29,32 @@ plugins {
   id("com.jakewharton.test-distribution")
 }
 
+// Optional per-publication version override. Used to publish multiple Hermes
+// flavors (lean/non-lean, static/dynamic) side-by-side without changing the
+// project-wide VERSION_NAME. Other zipline modules keep using the base version.
+providers.gradleProperty("ziplinePublicationVersion").orNull?.let {
+  version = it
+}
+
 val copyTestingJs = tasks.register<Copy>("copyTestingJs") {
   dependsOn(":zipline-testing:compileDevelopmentLibraryKotlinJs")
   destinationDir = rootProject.layout.buildDirectory.dir("generated/testingJs").get().asFile
   from(rootDir.resolve("zipline-testing/build/compileSync/js/main/developmentLibrary/kotlin"))
 }
+
+// iOS Hermes linkage mode. `static` embeds libhermesvm.a inside the klib;
+// `dynamic` produces a klib that links against an external hermesvm dylib/framework.
+enum class HermesIosLinkMode { STATIC, DYNAMIC }
+
+val hermesIosLean: Boolean =
+  providers.gradleProperty("hermesIosLean").orNull?.toBooleanStrictOrNull() ?: false
+
+val hermesIosLinkMode: HermesIosLinkMode =
+  when (providers.gradleProperty("hermesIosLinkMode").orNull?.lowercase()) {
+    "dynamic", "dylib" -> HermesIosLinkMode.DYNAMIC
+    "static", null -> HermesIosLinkMode.STATIC
+    else -> error("Unsupported hermesIosLinkMode. Use 'static' or 'dynamic'.")
+  }
 
 // Hermes is built per platform, all via Gradle-driven CMake (no shell scripts):
 //   1. Android: AGP's externalNativeBuild (native/hermes-jni-build per ABI).
@@ -162,12 +184,22 @@ kotlin {
       // of the host dylib built by the buildHermesHost* tasks below.
       val hermesDefFile = when (konanTarget.family) {
         Family.IOS -> layout.buildDirectory
-          .file("generated/cinterop/hermes-${konanTarget.name}.def").get().asFile
+          .file("generated/cinterop/hermes-${konanTarget.name}-${hermesIosLinkMode.name.lowercase()}${if (hermesIosLean) "-lean" else ""}.def").get().asFile
         else -> file("src/nativeInterop/cinterop/hermes.def")
       }
 
+      // Use a distinct cinterop name for the dynamic Hermes variant so that
+      // Kotlin/Native caches the static and dynamic cinterop artifacts
+      // separately. Otherwise both variants share the same klib unique name
+      // and K/N silently reuses the first-built cache (usually the static
+      // one), which makes the dynamic build link the static Hermes objects.
+      val hermesCinteropName = when (hermesIosLinkMode) {
+        HermesIosLinkMode.STATIC -> "hermes"
+        HermesIosLinkMode.DYNAMIC -> "hermesDynamic"
+      }
+
       main.cinterops {
-        create("hermes") {
+        create(hermesCinteropName) {
           defFile(hermesDefFile)
           packageName("app.cash.zipline.hermes")
           if (konanTarget.family != Family.IOS) {
@@ -542,8 +574,6 @@ val stageHermesHostDylibs: TaskProvider<Sync> =
 // is OFF by default so compile()/evaluate() work in dev and in the test
 // suite (dev-mode loadJsModule compiles JS on-device). Publish with:
 //   ./gradlew publish... -PhermesIosLean=true
-val hermesIosLean: Boolean =
-  providers.gradleProperty("hermesIosLean").orNull?.toBooleanStrictOrNull() ?: false
 
 fun registerBuildHermesStaticIos(
   konanTarget: KonanTarget,
@@ -552,7 +582,8 @@ fun registerBuildHermesStaticIos(
 ): TaskProvider<Exec> {
   val lowerName = konanTarget.name
   val buildDir = layout.buildDirectory.dir("hermes-static/$lowerName/cmake").get().asFile
-  val outputFile = File(buildDir, "libhermesvm.a")
+  val outputFileName = if (hermesIosLean) "libhermesvmlean.a" else "libhermesvm.a"
+  val outputFile = File(buildDir, outputFileName)
   return tasks.register<Exec>("buildHermesStatic${lowerName.replaceUnderscoreCamelCase()}") {
     description = "Build static Hermes archive for ${konanTarget.name}"
     group = "build"
@@ -618,31 +649,166 @@ val buildHermesStaticIosSimulatorArm64 =
     architectures = "arm64",
   )
 
-// Generate the cinterop .def consumed by the iOS cinterop task (referenced
-// in the cinterop block above). This must be a real task with a declared
-// output: writing the file at configuration time breaks after `clean` when
-// the configuration cache reuses a cached configuration.
-fun registerGenerateHermesDef(konanTarget: KonanTarget): TaskProvider<Task> {
-  val defFile = layout.buildDirectory.file("generated/cinterop/hermes-${konanTarget.name}.def")
-  return tasks.register("generateHermesDef${konanTarget.name.replaceUnderscoreCamelCase()}") {
-    description = "Generate hermes cinterop def for ${konanTarget.name}"
+// Build a dynamic Hermes+Zipline framework for a single iOS variant.
+// Primarily useful for size comparisons against the static archive build.
+fun registerBuildHermesDylibIos(
+  konanTarget: KonanTarget,
+  sdk: String,
+  architectures: String,
+): TaskProvider<Exec> {
+  val lowerName = konanTarget.name
+  val buildDir = layout.buildDirectory.dir("hermes-dylib/$lowerName/cmake").get().asFile
+  val frameworkName = if (hermesIosLean) "hermesvmlean" else "hermesvm"
+  val outputFile = File(buildDir, "_hermes/lib/$frameworkName.framework/$frameworkName")
+  return tasks.register<Exec>("buildHermesDylib${lowerName.replaceUnderscoreCamelCase()}") {
+    description = "Build dynamic Hermes framework for ${konanTarget.name}"
     group = "build"
-    outputs.file(defFile)
-    doLast {
-      val f = defFile.get().asFile
-      f.parentFile.mkdirs()
+    dependsOn(preBuildHermesHost)
+    inputs.dir(jsEngineRoot)
+    inputs.files(hermesGlueInputFiles)
+    inputs.files(hermesCmakeInputFiles)
+    inputs.file(file("native/hermes-ios.exports"))
+    inputs.property("hermesIosLean", hermesIosLean)
+    outputs.file(outputFile)
+    val cmakeBin = System.getenv("CMAKE_BIN") ?: "cmake"
+    val jobs = Runtime.getRuntime().availableProcessors().toString()
+    val targetName = if (hermesIosLean) "hermesvmlean" else "hermesvm"
+    workingDir(rootProject.projectDir)
+    commandLine(
+      "sh", "-c",
+      """
+      set -euo pipefail
+      SDK_PATH=$(xcrun --sdk '$sdk' --show-sdk-path)
+      CC=$(xcrun --sdk '$sdk' -find clang)
+      CXX=$(xcrun --sdk '$sdk' -find clang++)
+      $cmakeBin -S '${file("native/hermes-jni-build").absolutePath}' \
+        -B '${buildDir.absolutePath}' \
+        -G Ninja \
+        -DCMAKE_BUILD_TYPE=MinSizeRel \
+        -DCMAKE_SYSTEM_NAME=iOS \
+        -DCMAKE_C_COMPILER="${'$'}CC" \
+        -DCMAKE_CXX_COMPILER="${'$'}CXX" \
+        -DCMAKE_OSX_SYSROOT="${'$'}SDK_PATH" \
+        -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+        -DCMAKE_OSX_ARCHITECTURES='$architectures' \
+        -DHERMESVM_LEAN=${if (hermesIosLean) "ON" else "OFF"} \
+        -DHERMES_IOS_STATIC=OFF \
+        -DHERMES_SRC='${jsEngineRoot.absolutePath}' \
+        -DIMPORT_HOST_COMPILERS='${hermesImportCompilers.absolutePath}'
+      $cmakeBin --build '${buildDir.absolutePath}' --target $targetName -j $jobs
+      """.trimIndent()
+    )
+  }
+}
+
+val buildHermesDylibIosArm64 =
+  registerBuildHermesDylibIos(
+    KonanTarget.IOS_ARM64,
+    sdk = "iphoneos",
+    architectures = "arm64",
+  )
+
+val buildHermesDylibIosX64 =
+  registerBuildHermesDylibIos(
+    KonanTarget.IOS_X64,
+    sdk = "iphonesimulator",
+    architectures = "x86_64",
+  )
+
+val buildHermesDylibIosSimulatorArm64 =
+  registerBuildHermesDylibIos(
+    KonanTarget.IOS_SIMULATOR_ARM64,
+    sdk = "iphonesimulator",
+    architectures = "arm64",
+  )
+
+// Package the dynamic Hermes iOS frameworks into an XCFramework for manual
+// delivery to iOS demo apps. Output: build/distributions/Hermes.xcframework.
+val packageHermesIosXCFramework = tasks.register<Exec>("packageHermesIosXCFramework") {
+  description = "Package dynamic Hermes iOS frameworks into Hermes.xcframework"
+  group = "build"
+  dependsOn(buildHermesDylibIosArm64, buildHermesDylibIosSimulatorArm64)
+  val frameworkName = if (hermesIosLean) "hermesvmlean" else "hermesvm"
+  inputs.dir(layout.buildDirectory.dir("hermes-dylib/ios_arm64/cmake/_hermes/lib/$frameworkName.framework"))
+  inputs.dir(layout.buildDirectory.dir("hermes-dylib/ios_simulator_arm64/cmake/_hermes/lib/$frameworkName.framework"))
+  val outputDir = layout.buildDirectory.dir("distributions/Hermes.xcframework")
+  outputs.dir(outputDir)
+
+  val deviceFramework = layout.buildDirectory
+    .dir("hermes-dylib/ios_arm64/cmake/_hermes/lib/$frameworkName.framework").get().asFile
+  val simulatorFramework = layout.buildDirectory
+    .dir("hermes-dylib/ios_simulator_arm64/cmake/_hermes/lib/$frameworkName.framework").get().asFile
+
+  doFirst {
+    outputDir.get().asFile.parentFile.mkdirs()
+    delete(outputDir)
+  }
+  commandLine(
+    "xcodebuild", "-create-xcframework",
+    "-framework", deviceFramework.absolutePath,
+    "-framework", simulatorFramework.absolutePath,
+    "-output", outputDir.get().asFile.absolutePath,
+  )
+}
+
+val zipHermesIosXCFramework = tasks.register<Zip>("zipHermesIosXCFramework") {
+  description = "Zip Hermes.xcframework for distribution"
+  group = "build"
+  dependsOn(packageHermesIosXCFramework)
+  from(packageHermesIosXCFramework)
+  archiveFileName.set("Hermes.xcframework.zip")
+  destinationDirectory.set(layout.buildDirectory.dir("distributions"))
+}
+
+// Generate the cinterop .def consumed by the iOS cinterop task (referenced
+// in the cinterop block above). The file is written both at configuration
+// time (so Gradle's input validation sees an existing `definitionFile`) and
+// inside the task so it still participates in incremental builds.
+fun registerGenerateHermesDef(konanTarget: KonanTarget): TaskProvider<Task> {
+  val defFile = layout.buildDirectory.file("generated/cinterop/hermes-${konanTarget.name}-${hermesIosLinkMode.name.lowercase()}${if (hermesIosLean) "-lean" else ""}.def")
+
+  fun defText(): String = when (hermesIosLinkMode) {
+    HermesIosLinkMode.STATIC -> {
       val hermesStaticDir = layout.buildDirectory
         .dir("hermes-static/${konanTarget.name}/cmake").get().asFile
-      f.writeText(
-        """
-        package = app.cash.zipline.hermes
-        headers = ${file("native/hermes-ios/hermes-ios.h").absolutePath} ${file("native/hermes-core.h").absolutePath}
-        compilerOpts = -I${file("native/hermes-ios").absolutePath} -I${file("native").absolutePath}
-        staticLibraries = libhermesvm.a
-        libraryPaths = ${hermesStaticDir.absolutePath}
-        linkerOpts.ios = -framework Foundation -lsqlite3
-        """.trimIndent()
-      )
+      val hermesStaticLibName = if (hermesIosLean) "libhermesvmlean.a" else "libhermesvm.a"
+      """
+      package = app.cash.zipline.hermes
+      headers = ${file("native/hermes-ios/hermes-ios.h").absolutePath} ${file("native/hermes-core.h").absolutePath}
+      compilerOpts = -I${file("native/hermes-ios").absolutePath} -I${file("native").absolutePath}
+      staticLibraries = $hermesStaticLibName
+      libraryPaths = ${hermesStaticDir.absolutePath}
+      linkerOpts.ios = -framework Foundation -lsqlite3
+      """.trimIndent()
+    }
+    HermesIosLinkMode.DYNAMIC -> {
+      val frameworkName = if (hermesIosLean) "hermesvmlean" else "hermesvm"
+      val hermesDylibDir = layout.buildDirectory
+        .dir("hermes-dylib/${konanTarget.name}/cmake/_hermes/lib").get().asFile
+      """
+      package = app.cash.zipline.hermes
+      headers = ${file("native/hermes-ios/hermes-ios.h").absolutePath} ${file("native/hermes-core.h").absolutePath}
+      compilerOpts = -I${file("native/hermes-ios").absolutePath} -I${file("native").absolutePath}
+      linkerOpts.ios = -framework Foundation -framework $frameworkName -F${hermesDylibDir.absolutePath} -lsqlite3 -rpath @loader_path/Frameworks -rpath @executable_path/Frameworks
+      """.trimIndent()
+    }
+  }
+
+  // Write the file at configuration time so the cinterop task's
+  // `definitionFile` input passes Gradle validation before the task graph runs.
+  defFile.get().asFile.also {
+    it.parentFile.mkdirs()
+    it.writeText(defText())
+  }
+
+  return tasks.register("generateHermesDef${konanTarget.name.replaceUnderscoreCamelCase()}") {
+    description = "Generate hermes cinterop def for ${konanTarget.name} (${hermesIosLinkMode.name.lowercase()}${if (hermesIosLean) " lean" else ""})"
+    group = "build"
+    inputs.property("hermesIosLean", hermesIosLean)
+    inputs.property("hermesIosLinkMode", hermesIosLinkMode)
+    outputs.file(defFile)
+    doLast {
+      defFile.get().asFile.writeText(defText())
     }
   }
 }
@@ -651,19 +817,27 @@ val generateHermesDefIosArm64 = registerGenerateHermesDef(KonanTarget.IOS_ARM64)
 val generateHermesDefIosX64 = registerGenerateHermesDef(KonanTarget.IOS_X64)
 val generateHermesDefIosSimulatorArm64 = registerGenerateHermesDef(KonanTarget.IOS_SIMULATOR_ARM64)
 
-// The iOS Kotlin/Native interop tasks need the static archive to exist so
-// cinterop can copy it into the hermes.klib, and the generated .def to
-// exist as their declared definitionFile input. The archive is also declared
-// as an input: dependsOn alone only orders the tasks, so a rebuilt archive
-// would otherwise leave a stale copy inside the klib.
+// The iOS Kotlin/Native interop tasks need the Hermes artifact (static archive
+// or dynamic dylib) to exist before cinterop runs, and the generated .def to
+// exist as the declared definitionFile input.
+val hermesCinteropTaskNameForIos = when (hermesIosLinkMode) {
+  HermesIosLinkMode.STATIC -> "Hermes"
+  HermesIosLinkMode.DYNAMIC -> "HermesDynamic"
+}
 listOf(
-  Triple("cinteropHermesIosArm64", buildHermesStaticIosArm64, generateHermesDefIosArm64),
-  Triple("cinteropHermesIosX64", buildHermesStaticIosX64, generateHermesDefIosX64),
-  Triple("cinteropHermesIosSimulatorArm64", buildHermesStaticIosSimulatorArm64, generateHermesDefIosSimulatorArm64),
-).forEach { (taskName, staticTask, defTask) ->
-  tasks.matching { it.name == taskName }.configureEach {
-    dependsOn(staticTask, defTask)
-    inputs.files(staticTask.map { it.outputs.files })
+  "IosArm64" to Triple(buildHermesStaticIosArm64, buildHermesDylibIosArm64, generateHermesDefIosArm64),
+  "IosX64" to Triple(buildHermesStaticIosX64, buildHermesDylibIosX64, generateHermesDefIosX64),
+  "IosSimulatorArm64" to Triple(buildHermesStaticIosSimulatorArm64, buildHermesDylibIosSimulatorArm64, generateHermesDefIosSimulatorArm64),
+).forEach { (targetCamel, tasksTriple) ->
+  val (staticTask, dylibTask, defTask) = tasksTriple
+  val hermesTask = when (hermesIosLinkMode) {
+    HermesIosLinkMode.STATIC -> staticTask
+    HermesIosLinkMode.DYNAMIC -> dylibTask
+  }
+  val cinteropTaskName = "cinterop${hermesCinteropTaskNameForIos}${targetCamel}"
+  tasks.named<CInteropProcess>(cinteropTaskName) {
+    dependsOn(hermesTask, defTask)
+    inputs.files(hermesTask.map { it.outputs.files })
   }
 }
 
@@ -815,6 +989,16 @@ android {
 }
 
 configure<MavenPublishBaseExtension> {
+  // Static and dynamic Hermes variants are published as separate Maven
+  // artifacts (not as different versions of the same artifact). Using a version
+  // suffix like "-dylib" breaks Gradle resolution: transitive dependencies
+  // ask for the base version, and Gradle picks it over the suffixed one, so
+  // the dynamic build silently resolves to the static variant.
+  val publishArtifactId = when (hermesIosLinkMode) {
+    HermesIosLinkMode.STATIC -> project.name
+    HermesIosLinkMode.DYNAMIC -> "${project.name}-hermes-dylib"
+  }
+  coordinates(project.group.toString(), publishArtifactId, project.version.toString())
   configure(
     KotlinMultiplatform(javadocJar = JavadocJar.Empty())
   )
