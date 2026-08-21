@@ -111,6 +111,14 @@ expect class QuickJs : AutoCloseable {
   var rdmaChangeSink: RdmaChangeSink?
 
   /**
+   * Optional handler for RDMA bridge errors. Set by the host so that fatal
+   * RDMA assertions (e.g. an invalid bridge object) can stop the current
+   * session instead of killing the process.
+   */
+  @EngineApi
+  var rdmaErrorHandler: ((Throwable) -> Unit)?
+
+  /**
    * Initialize the RDMA changes channel. Registers a JS-Callable function on globalThis
    * so the JS guest can send Changes directly via JNI, bypassing JSON serialization.
    */

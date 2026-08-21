@@ -79,6 +79,8 @@ actual class QuickJs private constructor(
 
   actual var rdmaChangeSink: RdmaChangeSink? = null
 
+  actual var rdmaErrorHandler: ((Throwable) -> Unit)? = null
+
   /** Memory usage statistics for the JavaScript engine. */
   actual val memoryUsage: MemoryUsage
     get() = memoryUsage(context) ?: throw AssertionError()

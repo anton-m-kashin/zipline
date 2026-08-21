@@ -89,6 +89,7 @@ import app.cash.zipline.quickjs.JsTrue
 import app.cash.zipline.quickjs.JsUndefined
 import app.cash.zipline.quickjs.JsValueArrayToInstanceRef
 import app.cash.zipline.quickjs.JsValueGetBool
+import app.cash.zipline.quickjs.JsIsNumber
 import app.cash.zipline.quickjs.JsValueGetFloat64
 import app.cash.zipline.quickjs.JsValueGetInt
 import app.cash.zipline.quickjs.JsValueGetNormTag
@@ -201,7 +202,7 @@ actual class QuickJs private constructor(
     JS_AddGlobalThisGc(context)
   }
 
-  private var closed = false
+  internal var closed = false
   private var outboundChannel: CallChannel? = null
   private var functionList: CArrayPointer<JSCFunctionListEntry>? = null
 
@@ -460,6 +461,8 @@ actual class QuickJs private constructor(
 
   actual var rdmaChangeSink: RdmaChangeSink? = null
 
+  actual var rdmaErrorHandler: ((Throwable) -> Unit)? = null
+
   actual fun initRdmaChangesChannel() {
     if (rdmaChangeSink == null) return
 
@@ -674,24 +677,30 @@ actual class QuickJs private constructor(
   }
 
   internal fun rdmaAppendBridgeChange(argc: Int, argv: CArrayPointer<JSValue>): CValue<JSValue> {
+    if (argc < 2) return JsUndefined()
     val id = JsValueGetInt(JsValueArrayToInstanceRef(argv, 0))
     val jsToWrap = JsValueArrayToInstanceRef(argv, 1)
     val bridgeDispatchVal = JS_GetPropertyStr(context, jsToWrap, "bridge_dispatch")
-    if (JS_IsUndefined(bridgeDispatchVal) != 0) {
-      val ctorName = JS_GetPropertyStr(context, jsToWrap, "constructor")
-      val ctorNameStr = JS_GetPropertyStr(context, ctorName, "name")
-      val cstr = JS_ToCString(context, ctorNameStr)
-      val name = if (cstr != null) cstr.toKStringFromUtf8().also { JS_FreeCString(context, cstr) } else "unknown"
-      JS_FreeValue(context, ctorNameStr)
-      JS_FreeValue(context, ctorName)
+    try {
+      if (JS_IsUndefined(bridgeDispatchVal) != 0 || JsIsNumber(bridgeDispatchVal) == 0) {
+        val ctorName = JS_GetPropertyStr(context, jsToWrap, "constructor")
+        val ctorNameStr = JS_GetPropertyStr(context, ctorName, "name")
+        val cstr = JS_ToCString(context, ctorNameStr)
+        val name = if (cstr != null) cstr.toKStringFromUtf8().also { JS_FreeCString(context, cstr) } else "unknown"
+        JS_FreeValue(context, ctorNameStr)
+        JS_FreeValue(context, ctorName)
+        throw IllegalStateException(
+          "appendBridgeChange: bridge_dispatch missing or invalid for id=$id, constructor=$name"
+        )
+      }
+      val bits = JsValueGetFloat64(bridgeDispatchVal).toRawBits()
+      val dispatchFn = bits.toCPointer<UByteVar>()?.asStableRef<(CPointer<JSContext>, CValue<JSValue>) -> Any>()
+        ?: throw IllegalStateException("appendBridgeChange: bridge_dispatch pointer is null for id=$id")
+      val kToWrap = dispatchFn.get()(context, jsToWrap)
+      rdmaChangeSink?.createBridgeChange(id, kToWrap)
+    } finally {
       JS_FreeValue(context, bridgeDispatchVal)
-      throw NullPointerException("bridge_dispatch not set on JS object, constructor: $name")
     }
-    val dispatchFn = JsValueGetFloat64(bridgeDispatchVal).toRawBits()
-      .toCPointer<UByteVar>()!!.asStableRef<(CPointer<JSContext>, CValue<JSValue>) -> Any>()
-    val kToWrap = dispatchFn.get()(context, jsToWrap)
-    rdmaChangeSink!!.createBridgeChange(id, kToWrap)
-    JS_FreeValue(context, bridgeDispatchVal)
     return JsUndefined()
   }
 
@@ -981,12 +990,18 @@ internal fun rdmaAppendBridgeChangeGlobal(
   argc: Int,
   argv: CArrayPointer<JSValue>,
 ): CValue<JSValue> {
-  val quickJs = JS_GetRuntimeOpaque(JS_GetRuntime(context))!!.asStableRef<QuickJs>().get()
+  val opaque = JS_GetRuntimeOpaque(JS_GetRuntime(context))
+    ?: return JsUndefined()
+  val quickJs = opaque.asStableRef<QuickJs>().get()
+  if (quickJs.closed || quickJs.rdmaChangeSink == null) {
+    return JsUndefined()
+  }
   return try {
     quickJs.rdmaAppendBridgeChange(argc, argv)
   } catch (t: Throwable) {
     t.printStackTrace()
-    throw t
+    quickJs.rdmaErrorHandler?.invoke(t)
+    JsUndefined()
   }
 }
 
